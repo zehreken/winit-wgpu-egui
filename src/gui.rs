@@ -1,10 +1,7 @@
-use egui::{Color32, RichText, ViewportId};
+use egui::{Color32, RichText, Ui, ViewportId};
 use egui_wgpu::wgpu::TextureFormat;
-use egui_wgpu::{Renderer, ScreenDescriptor};
-use egui_winit::{
-    egui::{self, ClippedPrimitive, Context, TexturesDelta},
-    State,
-};
+use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
+use egui_winit::{State, egui};
 use wgpu::{Device, Queue};
 use winit::window::Window;
 
@@ -19,14 +16,14 @@ impl Test {
         }
     }
 
-    fn draw(&mut self, ctx: &Context, fps: f32) {
-        egui::TopBottomPanel::top("menubar_container").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
+    fn draw(&mut self, ui: &mut Ui, fps: f32) {
+        egui::Panel::top("menubar_container").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
                 ui.label(RichText::new(format!("FPS: {0:.2}", fps)).color(Color32::RED));
                 ui.menu_button("File", |ui| {
                     if ui.button("About...").clicked() {
                         self.is_window_open = true;
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
             });
@@ -34,7 +31,7 @@ impl Test {
 
         egui::Window::new("Hello, winit-wgpu-egui")
             .open(&mut self.is_window_open)
-            .show(ctx, |ui| {
+            .show(ui.ctx(), |ui| {
                 ui.label(
                     "This is the most basic example of how to use winit, wgpu and egui together.",
                 );
@@ -45,12 +42,12 @@ impl Test {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x /= 2.0;
                     ui.label("Learn more about wgpu at");
-                    ui.hyperlink("https://docs.rs/winit");
+                    ui.hyperlink("https://docs.rs/wgpu");
                 });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x /= 2.0;
                     ui.label("Learn more about winit at");
-                    ui.hyperlink("https://docs.rs/wgpu");
+                    ui.hyperlink("https://docs.rs/winit");
                 });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x /= 2.0;
@@ -62,47 +59,32 @@ impl Test {
 }
 
 pub struct Gui {
-    ctx: Context,
+    ctx: egui::Context,
     state: State,
     renderer: Renderer,
-    screen_descriptor: ScreenDescriptor,
     view: Test,
-    paint_jobs: Vec<ClippedPrimitive>,
-    textures: TexturesDelta,
 }
 
 impl Gui {
-    pub fn new(window: &Window, device: &wgpu::Device, texture_format: TextureFormat) -> Self {
-        let scale_factor = window.scale_factor();
-        let size = window.inner_size();
+    pub fn new(window: &Window, device: &Device, texture_format: TextureFormat) -> Self {
         let max_texture_size = device.limits().max_texture_dimension_2d as usize;
 
-        let egui_ctx = Context::default();
-        let egui_state = egui_winit::State::new(
-            egui_ctx.clone(),
+        let ctx = egui::Context::default();
+        let state = State::new(
+            ctx.clone(),
             ViewportId::ROOT,
             window,
-            Some(scale_factor as f32),
+            Some(window.scale_factor() as f32),
+            window.theme(),
             Some(max_texture_size),
         );
-
-        let screen_descriptor = ScreenDescriptor {
-            size_in_pixels: [size.width, size.height],
-            pixels_per_point: scale_factor as f32,
-        };
-        let renderer = Renderer::new(device, texture_format, None, 1);
-        let textures = TexturesDelta::default();
-
-        let view = Test::new();
+        let renderer = Renderer::new(device, texture_format, RendererOptions::default());
 
         Self {
-            ctx: egui_ctx,
-            state: egui_state,
+            ctx,
+            state,
             renderer,
-            screen_descriptor,
-            view,
-            paint_jobs: vec![],
-            textures,
+            view: Test::new(),
         }
     }
 
@@ -110,71 +92,73 @@ impl Gui {
         let _ = self.state.on_window_event(window, event);
     }
 
-    // resize
-
-    // update scale factor
-
     pub fn render(
         &mut self,
         window: &Window,
         render_target: &wgpu::TextureView,
         device: &Device,
         queue: &Queue,
+        size_in_pixels: [u32; 2],
         fps: f32,
     ) {
         let raw_input = self.state.take_egui_input(window);
-        let output = self.ctx.run(raw_input, |egui_ctx| {
-            self.view.draw(egui_ctx, fps);
+        let mut output = self.ctx.run_ui(raw_input, |ui| {
+            self.view.draw(ui, fps);
         });
 
-        self.textures.append(output.textures_delta);
         self.state
             .handle_platform_output(window, output.platform_output);
-        self.paint_jobs = self
-            .ctx
-            .tessellate(output.shapes, window.scale_factor() as f32);
+        let paint_jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let screen_descriptor = ScreenDescriptor {
+            size_in_pixels,
+            pixels_per_point: output.pixels_per_point,
+        };
 
         // Upload all resources to the GPU.
-        for (id, image_delta) in &self.textures.set {
-            self.renderer
-                .update_texture(device, queue, *id, image_delta);
+        // Deltas must be drained: egui asserts on drop that every delta was handled.
+        for (id, image_deltas) in output.textures_delta.set.drain() {
+            for image_delta in &image_deltas {
+                self.renderer.update_texture(device, queue, id, image_delta);
+            }
         }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("gui encoder"),
         });
-        self.renderer.update_buffers(
+        let user_cmd_bufs = self.renderer.update_buffers(
             device,
             queue,
             &mut encoder,
-            &self.paint_jobs,
-            &self.screen_descriptor,
+            &paint_jobs,
+            &screen_descriptor,
         );
 
         // Render egui with WGPU
         {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("egui"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: render_target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
+            let mut rpass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("egui"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: render_target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                // egui-wgpu requires a RenderPass<'static>
+                .forget_lifetime();
 
             self.renderer
-                .render(&mut rpass, &self.paint_jobs, &self.screen_descriptor);
+                .render(&mut rpass, &paint_jobs, &screen_descriptor);
         }
-        // dropping rpass here
-        queue.submit(Some(encoder.finish()));
+        queue.submit(user_cmd_bufs.into_iter().chain(Some(encoder.finish())));
+
         // Cleanup
-        let textures = std::mem::take(&mut self.textures);
-        for id in &textures.free {
-            self.renderer.free_texture(id);
+        for id in output.textures_delta.free.drain() {
+            self.renderer.free_texture(&id);
         }
     }
 }

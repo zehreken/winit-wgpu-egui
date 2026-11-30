@@ -1,7 +1,8 @@
+// cargo build --release --target wasm32-unknown-unknown
 mod app;
 mod gui;
 mod renderer;
 
 fn main() {
-    pollster::block_on(app::start());
+    app::run();
 }
